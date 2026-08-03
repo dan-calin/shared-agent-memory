@@ -9,6 +9,8 @@ const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
 const board = require('../lib/board');
+const secrets = require('../lib/secrets');
+const memoryProxy = require('../lib/memory-proxy');
 
 const cli = path.join(__dirname, '..', 'bin', 'cli.js');
 const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'sam-test-'));
@@ -16,7 +18,12 @@ const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'sam-test-'));
 function run(args, input, cwd) {
   const env = { ...process.env, SHARED_AGENT_MEMORY_HOME: tmpHome, NO_COLOR: '1' };
   delete env.CLAUDE_SESSION_ID; // keep session behavior deterministic in tests
-  return execFileSync('node', [cli, ...args], { env, encoding: 'utf8', input, cwd });
+  return execFileSync('node', [cli, ...args], {
+    env,
+    encoding: 'utf8',
+    input,
+    cwd: cwd || tmpHome,
+  });
 }
 
 function assert(cond, msg) {
@@ -29,6 +36,53 @@ function assert(cond, msg) {
 }
 
 try {
+  // Secret scanner: allow references/placeholders, reject credential values.
+  const fakeApiKey = 'sk-' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4';
+  assert(secrets.scan('Uses OPENAI_API_KEY from the environment').length === 0, 'env-var name is allowed');
+  assert(secrets.scan('OPENAI_API_KEY=[REDACTED]').length === 0, 'redacted placeholder is allowed');
+  assert(secrets.scan(`OPENAI_API_KEY=${fakeApiKey}`).length > 0, 'API key assignment is detected');
+  assert(secrets.scan('MY_API_KEY=ordinary-looking-secret-value').length > 0, 'prefixed secret assignment is detected');
+  assert(secrets.scan('MY_API_KEY=[ordinary-looking-secret-value]').length > 0, 'brackets cannot bypass detection');
+  assert(
+    secrets.scan('-----BEGIN PRIVATE KEY-----\nnot-a-real-key').length > 0,
+    'private key material is detected'
+  );
+
+  const blockedLine = memoryProxy.processClientLine(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 7,
+    method: 'tools/call',
+    params: {
+      name: 'add_observations',
+      arguments: { observations: [{ entityName: 'p/x', contents: [`token=${fakeApiKey}`] }] },
+    },
+  }));
+  assert(!blockedLine.forward, 'guard blocks a secret-bearing memory write');
+  assert(JSON.parse(blockedLine.response).result.isError === true, 'blocked write returns an MCP tool error');
+  assert(!blockedLine.response.includes(fakeApiKey), 'blocked response never echoes the suspected value');
+
+  const safeLine = memoryProxy.processClientLine(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 8,
+    method: 'tools/call',
+    params: {
+      name: 'add_observations',
+      arguments: { observations: [{ entityName: 'p/x', contents: ['Uses OPENAI_API_KEY'] }] },
+    },
+  }));
+  assert(safeLine.forward, 'guard forwards a safe memory write');
+
+  const cleanupLine = memoryProxy.processClientLine(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 9,
+    method: 'tools/call',
+    params: {
+      name: 'delete_observations',
+      arguments: { deletions: [{ entityName: 'p/x', observations: [fakeApiKey] }] },
+    },
+  }));
+  assert(cleanupLine.forward, 'guard permits deletion of an existing secret');
+
   // Pretend both agents exist on this machine.
   fs.mkdirSync(path.join(tmpHome, '.claude'), { recursive: true });
   fs.writeFileSync(path.join(tmpHome, '.claude.json'), '{}\n');
@@ -43,9 +97,14 @@ try {
     claudeCfg.mcpServers.memory.env.MEMORY_FILE_PATH.includes('.agent-memory'),
     'claude memory points at shared store'
   );
+  assert(
+    claudeCfg.mcpServers.memory.args.some((arg) => arg.includes('memory-server.js')),
+    'claude memory runs through the secret guard'
+  );
 
   const codexToml = fs.readFileSync(path.join(tmpHome, '.codex', 'config.toml'), 'utf8');
   assert(codexToml.includes('[mcp_servers.memory]'), 'codex config has memory server');
+  assert(codexToml.includes('memory-server.js'), 'codex memory runs through the secret guard');
   assert(codexToml.includes('model = "x"'), 'codex existing config preserved');
 
   const claudeMd = fs.readFileSync(path.join(tmpHome, '.claude', 'CLAUDE.md'), 'utf8');
@@ -57,6 +116,15 @@ try {
   assert(
     fs.existsSync(path.join(tmpHome, '.agent-memory', 'README.md')),
     'memory store README written'
+  );
+  assert(
+    fs.existsSync(path.join(tmpHome, '.agent-memory', '.server', 'bin', 'memory-server.js')),
+    'local secret guard is installed beside memory'
+  );
+  const protectedStatus = run(['status']);
+  assert(
+    (protectedStatus.match(/secret guard ✓/g) || []).length === 2,
+    'status confirms both agents use the secret guard'
   );
 
   // Idempotency: a second install must not duplicate the codex block.
@@ -101,6 +169,16 @@ try {
   assert(rec.type === 'entity' && rec.name === 'p/x', 'doctor preserved the entity data');
   assert(fs.existsSync(memFile + '.bak'), 'doctor backed up the original');
 
+  fs.writeFileSync(memFile, JSON.stringify({
+    type: 'entity',
+    name: 'p/unsafe',
+    entityType: 'feature',
+    observations: [`API_KEY=${fakeApiKey}`],
+  }) + '\n');
+  const secretDoctorOut = run(['doctor']);
+  assert(secretDoctorOut.includes('Secret scan found'), 'doctor reports secrets in existing memory');
+  assert(!secretDoctorOut.includes(fakeApiKey), 'doctor never prints a suspected secret');
+
   // Project init: creates .shared-memory plus selected agent instruction files.
   const tmpProject = fs.mkdtempSync(path.join(tmpHome, 'project-'));
   fs.writeFileSync(path.join(tmpProject, 'CLAUDE.md'), '# Existing Claude notes\n\nDo not remove me.\n');
@@ -108,6 +186,7 @@ try {
   assert(initOut.includes('Project shared memory init'), 'init reports project setup');
   assert(fs.existsSync(path.join(tmpProject, '.shared-memory', 'memory.json')), 'init creates project memory');
   assert(fs.existsSync(path.join(tmpProject, '.shared-memory', 'activity.jsonl')), 'init creates project board');
+  assert(fs.existsSync(path.join(tmpProject, '.shared-memory', '.gitignore')), 'init ignores memory data from git');
   assert(fs.existsSync(path.join(tmpProject, '.shared-memory', 'manifest.json')), 'init creates project manifest');
   assert(fs.existsSync(path.join(tmpProject, '.shared-memory', 'INSTRUCTIONS.md')), 'init creates manual instructions');
   assert(fs.readFileSync(path.join(tmpProject, 'AGENTS.md'), 'utf8').includes('shared-agent-memory-project'), 'init writes Codex instructions');
@@ -176,7 +255,7 @@ try {
   assert(boardOut.includes('codex') && boardOut.includes('src/a.js'), 'board shows active claims');
 
   // Relative vs absolute forms of the SAME file conflict…
-  const conflictOut = run(['claim', path.resolve('src/a.js'), '--as', 'claude', '--note', 'same file, absolute']);
+  const conflictOut = run(['claim', path.resolve(tmpHome, 'src/a.js'), '--as', 'claude', '--note', 'same file, absolute']);
   assert(conflictOut.includes('Active conflict warning') && conflictOut.includes('codex'), 'claim warns on conflicting file');
   // …but merely sharing a basename in different directories does NOT.
   const noConfOut = run(['claim', 'other/dir/a.js', '--as', 'claude']);
@@ -184,7 +263,7 @@ try {
 
   const hookOut = run(
     ['hook', 'pre-edit', '--mode', 'warn'],
-    JSON.stringify({ cwd: process.cwd(), tool_input: { file_path: path.resolve('src/a.js') } })
+    JSON.stringify({ cwd: tmpHome, tool_input: { file_path: path.resolve(tmpHome, 'src/a.js') } })
   );
   const hookJson = JSON.parse(hookOut);
   assert(
@@ -199,7 +278,7 @@ try {
   try {
     run(
       ['hook', 'pre-edit', '--mode', 'block'],
-      JSON.stringify({ cwd: process.cwd(), tool_input: { file_path: path.resolve('src/a.js') } })
+      JSON.stringify({ cwd: tmpHome, tool_input: { file_path: path.resolve(tmpHome, 'src/a.js') } })
     );
   } catch (e) {
     blocked = e;
@@ -231,12 +310,12 @@ try {
   run(['claim', 'x.js', '--as', 'claude', '--session', 'AAA']);
   const otherSession = run(
     ['hook', 'pre-edit'],
-    JSON.stringify({ session_id: 'BBB', cwd: process.cwd(), tool_input: { file_path: path.resolve('x.js') } })
+    JSON.stringify({ session_id: 'BBB', cwd: tmpHome, tool_input: { file_path: path.resolve(tmpHome, 'x.js') } })
   );
   assert(otherSession.includes('claude'), 'hook warns a different Claude session about the claim');
   const sameSession = run(
     ['hook', 'pre-edit'],
-    JSON.stringify({ session_id: 'AAA', cwd: process.cwd(), tool_input: { file_path: path.resolve('x.js') } })
+    JSON.stringify({ session_id: 'AAA', cwd: tmpHome, tool_input: { file_path: path.resolve(tmpHome, 'x.js') } })
   );
   assert(sameSession.trim() === '', 'hook stays quiet for the session that made the claim');
   assert(run(['release', '--as', 'claude', '--session', 'AAA']).includes('Released 1 claim'), 'session-scoped release works');

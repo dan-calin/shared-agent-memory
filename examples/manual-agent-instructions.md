@@ -13,6 +13,9 @@ You share a memory with my other coding agents via the "memory" MCP server.
 - After finishing meaningful work, or when I say "remember X", record ONE terse line via
   mcp__memory__add_observations (or create_entities, named "project/file-or-feature").
   Format: "what changed (claude, YYYY-MM-DD HH:MM)". No prose. Save once, not per edit.
+- Never store API keys, tokens, passwords, cookies, private keys, authorization headers,
+  .env values, or credential-bearing URLs. Save only env-var names or [REDACTED].
+  Never edit memory.json directly; all writes must pass through the guarded MCP server.
 - Link related entities with mcp__memory__create_relations when it aids recall
   (e.g. serviceA --depends-on--> db).
 ```
@@ -26,6 +29,9 @@ You share a memory with my other coding agents via the "memory" MCP server.
 - After finishing meaningful work, or when I say "remember X", record ONE terse line via
   add_observations (or create_entities, named "project/file-or-feature").
   Format: "what changed (codex, YYYY-MM-DD HH:MM)". No prose. Save once, not per edit.
+- Never store API keys, tokens, passwords, cookies, private keys, authorization headers,
+  .env values, or credential-bearing URLs. Save only env-var names or [REDACTED].
+  Never edit memory.json directly; all writes must pass through the guarded MCP server.
 - Link related entities with create_relations when it aids recall
   (e.g. serviceA --depends-on--> db).
 ```
@@ -38,5 +44,7 @@ A shared "memory" MCP server links all my coding agents. Use it to avoid re-expl
 - Task end / on "remember X": add_observations (or create_entities) named
   "project/file-or-feature", with one terse line: "what changed (agent, YYYY-MM-DD HH:MM)".
   Keep it short. Save once per task.
+- Never store secrets or credential values. Save only env-var names or [REDACTED], and
+  never edit memory.json directly; all writes must use the guarded MCP server.
 - Link related entities with create_relations when it helps retrieval.
 ```

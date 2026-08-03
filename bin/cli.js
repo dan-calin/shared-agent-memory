@@ -13,6 +13,8 @@ const fsx = require('../lib/fsx');
 const board = require('../lib/board');
 const coordination = require('../lib/coordination');
 const project = require('../lib/project');
+const memoryProxy = require('../lib/memory-proxy');
+const secrets = require('../lib/secrets');
 
 function parseArgs(argv) {
   const out = { _: [], flags: {} };
@@ -96,6 +98,8 @@ function cmdInstall(flags) {
   }
   instructions.writeMemoryReadme(memoryDir, dry);
   log.step(`Shared memory file: ${memoryFile}`);
+  const guardEntry = memoryProxy.install(memoryDir, dry);
+  log.step(`Write-time secret guard: ${guardEntry}`);
 
   const targets = selectTargets(flags);
   if (targets.length === 0) {
@@ -188,7 +192,7 @@ function cmdStatus(flags) {
     }
     const instrOk = instructions.isInstalled(instrFile);
     log.plain(
-      `  ${name.padEnd(12)} server ${log.mark(st.configured)}   instructions ${log.mark(instrOk)}`
+      `  ${name.padEnd(12)} server ${log.mark(st.configured)}   secret guard ${log.mark(st.protected)}   instructions ${log.mark(instrOk)}`
     );
   }
 }
@@ -210,6 +214,7 @@ function doctorMemory(file, dry) {
   }
   const raw = fs.readFileSync(file, 'utf8');
   const result = store.classify(raw);
+  auditMemorySecrets(raw, result);
 
   if (result.kind === 'empty') return log.ok('Store is empty — OK.');
   if (result.kind === 'ndjson') {
@@ -228,6 +233,28 @@ function doctorMemory(file, dry) {
     fs.writeFileSync(file + '.bak', raw);
     log.info(`Backed up to ${file}.bak — inspect it by hand, or delete the store to reset.`);
   }
+}
+
+function auditMemorySecrets(raw, result) {
+  let target = raw;
+  if (result.kind === 'ndjson') {
+    target = raw
+      .split(/\r?\n/)
+      .filter((line) => line.trim())
+      .map((line) => JSON.parse(line));
+  } else if (result.kind === 'pretty') {
+    target = result.doc;
+  }
+  const findings = secrets.scan(target);
+  if (findings.length === 0) {
+    log.ok('Secret scan found no suspicious credentials.');
+    return;
+  }
+  log.warn(
+    `Secret scan found ${findings.length} suspicious value${findings.length === 1 ? '' : 's'} ` +
+    `(${secrets.summary(findings)}).`
+  );
+  log.info('Values were not printed. Remove them from memory, rotate any real credentials, and rerun doctor.');
 }
 
 // The coordination board is the same hand-editable-NDJSON risk as the memory
@@ -475,7 +502,7 @@ Commands:
   board         Show active coordination claims
   coordination  Turn advisory coordination instructions/hooks on or off
   hook          Internal hook entrypoints for supported agents
-  doctor        Check/repair the memory file and coordination board formats
+  doctor        Scan for secrets and check/repair memory + board formats
   uninstall     Remove the memory server + instruction blocks
   status        Show what is currently configured
   help          Show this help

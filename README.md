@@ -234,15 +234,20 @@ Paste the block into a **global** file (applies to every project) or a
 
 ## How it works
 
-- **Storage:** `@modelcontextprotocol/server-memory`, a knowledge graph of
+- **Storage:** a local secret-scanning guard in front of
+  `@modelcontextprotocol/server-memory`, a knowledge graph of
   *entities* (named `project/file-or-feature`) with short *observations*, plus
   *relations* between them (`serviceA --depends-on--> db`) so recall is
   relationship-aware, not just keyword matching.
-- **Sharing:** every agent's MCP config launches that server with the same
+- **Sharing:** every agent's MCP config launches the guarded server with the same
   `MEMORY_FILE_PATH`, so they all read/write one plain JSON file.
 - **Discipline:** the installed instructions enforce token efficiency — search
   with a few keywords (never dump the whole graph), scope entities by project so
   searches stay relevant, and save one terse line per unit of work.
+- **Secret safety:** mutating MCP calls are rejected when they contain a known
+  credential format, credential assignment, private key, authorization value,
+  credential-bearing URL, or suspicious high-entropy token. Rejected values are
+  never written or echoed back.
 
 See [`templates/memory-readme.md`](templates/memory-readme.md) for the data model
 and [`examples/manual-agent-instructions.md`](examples/manual-agent-instructions.md)
@@ -255,23 +260,36 @@ and argue a "memory service" is a fragile dependency. This project splits the
 difference:
 
 - **Under the hood it *is* a plain file.** `~/.agent-memory/memory.json` is
-  human-readable, diffable, and git-able (NDJSON — one record per line). Even if
-  the server never ran you could `cat`, grep, or carefully hand-edit it. If a hand
-  edit ever breaks the format, `shared-agent-memory doctor` repairs it.
+  human-readable and diffable (NDJSON — one record per line). Do not commit,
+  cloud-sync, paste, or hand-edit it: direct edits bypass the secret guard. If
+  the format is damaged, `shared-agent-memory doctor` diagnoses and repairs it.
 - **The "server" is not a daemon.** Each agent launches
-  `@modelcontextprotocol/server-memory` on demand via `npx`, and it exits with the
-  session — nothing to keep running, monitor, or deploy.
+  the locally installed guard, which starts `@modelcontextprotocol/server-memory`
+  on demand and exits with the session — nothing to keep running or deploy.
 - **What you gain over grep:** a structured query interface (`search_nodes`) and
   real relations (`A --depends-on--> B`) that every MCP-speaking tool understands,
   instead of each tool inventing its own file format.
 - **Honest cost:** it needs Node, and the first run does an `npx` fetch. On a
   locked-down or offline CI box, read the JSON file directly instead.
 
-## Versioning & governance
+## Security & governance
 
-Because the store is a single JSON file, you get history and rollback for free:
-put `~/.agent-memory/` under git. If an agent writes something wrong, `git revert`
-it. Diffs show exactly what each agent learned and when.
+- Treat memory as non-secret storage. Save environment-variable names, never
+  their values.
+- Never point an agent directly at `@modelcontextprotocol/server-memory`; that
+  bypasses the write-time guard installed in `.server/`.
+- Do not put the store under Git or ordinary cloud sync. Use an encrypted,
+  access-controlled local backup if history is required.
+- Run `shared-agent-memory doctor` to scan existing records. It reports only
+  finding categories and counts, never suspected values.
+- A finding means the credential may already have been exposed: remove the
+  record and rotate the credential. Encryption at rest does not undo exposure.
+
+The guard covers writes made through the configured memory MCP server. It cannot
+prevent a process running as your OS user from editing `memory.json` directly,
+and pattern-based detection cannot prove that every transformed or deliberately
+split secret will be recognized. Keep filesystem access narrow and treat the
+guard as defense in depth, not a replacement for a secrets manager.
 
 ## Design goals & non-goals
 
@@ -308,7 +326,7 @@ end: no infra, one file, works across Claude Code and Codex today.
 | --- | --- |
 | Claude Code | `~/.claude.json` (MCP server) + `~/.claude/CLAUDE.md` (instructions) |
 | Codex CLI | `~/.codex/config.toml` (MCP server) + `~/.codex/AGENTS.md` (instructions) |
-| Anything else | Point its MCP config at the same `MEMORY_FILE_PATH` (see examples) |
+| Anything else | Launch the installed `.server/bin/memory-server.js` guard and use the same `MEMORY_FILE_PATH` |
 
 Want another agent supported out of the box? PRs welcome — add a module under
 `lib/` mirroring `lib/claude.js`.
@@ -325,8 +343,10 @@ pre-edit hook if `coordination on` was ever run, so nothing stale is left behind
 
 ## FAQ
 
-**Is my memory sent anywhere?** No. It's a local JSON file. Nothing leaves your
-machine unless you sync that file yourself.
+**Is my memory sent anywhere?** The file is local and is not uploaded by this
+package. Records returned by a memory search do enter the requesting AI agent's
+model context, so a secret stored there could later be sent to that model
+provider. This is why the write guard and existing-store scan matter.
 
 **Does it keep separate projects apart?** One shared store holds everything;
 projects are separated by **naming** — entities are `project/file-or-feature`, and
@@ -342,8 +362,8 @@ always-there backstop.
 via `cmd /c npx` automatically.
 
 **Memory server throwing JSON parse errors?** The store is NDJSON (one object per
-line); something wrote it pretty-printed. Run `shared-agent-memory doctor` to
-repair it — it backs up the original first.
+line). Run `shared-agent-memory doctor` to scan and repair it — malformed files
+are backed up before repair.
 
 ## Credits
 
